@@ -1135,7 +1135,12 @@ function setupConnection(c, dialed){
     if(!accepted||conns.get(c.peer)!==c) return;
     conns.delete(c.peer); onMemberLeft(c.peer);
   });
-  c.on('error',err=>{ if(accepted) toast('خطای اتصال: '+(err.message||err.type||'نامشخص')); });
+  c.on('error',err=>{
+    pendingDial.delete(c.peer);
+    const detail = peerErrMsg(err);
+    if(accepted) toast('خطای اتصال: '+detail);
+    else if(dialed) toast('اتصال به همتا ناموفق بود: '+detail);
+  });
 }
 
 const MAX_TRIES = 4, SERVER_TIMEOUT = 12000, HOST_TIMEOUT = 20000;
@@ -1253,13 +1258,47 @@ function joinRoom(tryNo){
     if (p!==peer || done) return;
     clearTimeout(peerOpenTimeout);
     logStep('متصل شد','ok'); logStep('اتصال به میزبان...');
-    const c = p.connect(PREFIX + code, { reliable: true });
-    hostTimer = setTimeout(()=>{ if (!c.open) fail('اتصال به میزبان برقرار نشد'); }, HOST_TIMEOUT);
-    c.on('open', () => { if (done) return; done = true; clearTimeout(hostTimer); startKeepAlive(p); });
+    let c;
+    try {
+      c = p.connect(PREFIX + code, { reliable: true });
+    } catch (err) {
+      fail('شروع اتصال به میزبان ناموفق شد: ' + peerErrMsg(err));
+      return;
+    }
+
+    // خطاهای خودِ DataConnection را هم بگیر؛ قبلاً خطای قبل از open
+    // نادیده گرفته می‌شد و کاربر فقط پیام timeout می‌دید.
+    hostTimer = setTimeout(() => {
+      if (!done && !c.open) fail('پاسخی از میزبان دریافت نشد؛ میزبان باید آنلاین بماند و کد اتاق تازه باشد');
+    }, HOST_TIMEOUT);
+
+    c.on('open', () => {
+      if (done) return;
+      done = true;
+      clearTimeout(hostTimer);
+      startKeepAlive(p);
+    });
+    c.on('error', err => {
+      if (done) {
+        toast('خطای ارتباط با میزبان: ' + peerErrMsg(err));
+        return;
+      }
+      fail('ارتباط با میزبان ناموفق بود: ' + peerErrMsg(err),
+           err && err.type === 'peer-unavailable' ? 2500 : 1200);
+    });
+    c.on('close', () => {
+      if (!done) fail('ارتباط پیش از برقراری توسط میزبان بسته شد');
+    });
+
     setupConnection(c,true);
   });
   p.on('call', onMediaCall);
   p.on('connection', c => { if (p!==peer) return; setupConnection(c,false); });
+  p.on('disconnected', () => {
+    if (p===peer && !p.destroyed) {
+      try { p.reconnect(); } catch {}
+    }
+  });
   p.on('error', err => {
     if (p!==peer) return;
     if (!done) return fail(peerErrMsg(err), err.type==='peer-unavailable' ? 2500 : 1200);
